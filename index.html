@@ -4,7 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
+<meta name="theme-color" content="#f6f3ee" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#171614" media="(prefers-color-scheme: dark)">
 <title>Work Music</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500&family=Inter:wght@400;500&display=swap" rel="stylesheet">
 <style>
@@ -279,6 +284,7 @@ body.full .wrap > .rule { min-height: 1.4em; }
 
   <p class="rule" id="rule"></p>
   <button class="switch" id="switch" type="button"></button>
+  <button class="switch" id="installBtn" type="button" hidden>Install Music Lounge as an app</button>
 </div>
 
 <script>
@@ -835,8 +841,15 @@ window.onSpotifyWebPlaybackSDKReady = () => {
     setToggleIcon();
   });
 
-  player.addListener("initialization_error", () =>
-    setRule("This browser can't play Spotify here. Chrome on a laptop works best.", true));
+  // This browser can't run Spotify's in-page player: play through the Spotify app instead.
+  player.addListener("initialization_error", () => {
+    try { player.disconnect(); } catch (e) {}
+    player = null;
+    remote = true;
+    setRule("This browser can't play Spotify by itself, so music plays through your Spotify app.");
+    startPoll();
+    if (pending) { const p = pending; pending = null; playRemote(p); }
+  });
   player.addListener("authentication_error", () => { clearAuth(); showSignIn("Spotify needs you to sign in again."); });
   player.addListener("account_error", () =>
     setRule("Spotify says this account can't play here. It needs Premium, and the account has to be added under User Management in your Spotify developer app.", true));
@@ -860,6 +873,7 @@ async function api(path, method, body) {
 }
 
 async function playUri(opt) {
+  if (remote) return playRemote(opt);
   if (!deviceId) { pending = opt; setRule("Getting the player ready…"); return; }
   try {
     // Playlists start on shuffle so they don't open on the same song every day; albums play in order.
@@ -889,15 +903,114 @@ function choose(opt, btn) {
   playUri(opt);
 }
 
-$("toggle").addEventListener("click", () => player && player.togglePlay());
-$("next").addEventListener("click", () => player && player.nextTrack());
-$("prev").addEventListener("click", () => player && player.previousTrack());
+// ===========================================================================
+// Phones: Spotify's in-page player only runs in desktop browsers, so on a phone
+// this page is a remote for the Spotify app (Spotify Connect). Tap a record and
+// it plays in Spotify on this phone; the bar and turntable here follow along.
+// ===========================================================================
+const IS_PHONE = (navigator.userAgentData && navigator.userAgentData.mobile) ||
+  /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+let remote = IS_PHONE;
+let remotePending = null, pollTimer = null;
+
+// Where to play: this phone's Spotify app. On a computer that fell back to remote, whatever Spotify is active.
+async function findDevice() {
+  const j = await (await api("/me/player/devices", "GET")).json();
+  const ok = (j.devices || []).filter(d => !d.is_restricted && d.id);
+  const phones = ok.filter(d => d.type === "Smartphone");
+  if (IS_PHONE) return phones.find(d => d.is_active) || phones[0] || null;
+  return ok.find(d => d.is_active) || ok[0] || null;
+}
+
+// Spotify isn't running: open it on this record, then start playing once you come back.
+function openSpotifyApp(opt) {
+  remotePending = opt;
+  setRule("Opening Spotify. Come back here and it starts playing.");
+  location.href = opt.uri;
+  setTimeout(() => {
+    if (!document.hidden && remotePending === opt) setRule("Couldn't open the Spotify app. Check that it's installed and signed in on this phone.", true);
+  }, 2500);
+}
+
+async function playRemote(opt, tries) {
+  tries = tries || 0;
+  try {
+    const dev = await findDevice();
+    if (!dev) {
+      if (tries === 0) { openSpotifyApp(opt); return; }
+      if (tries < 4) { setTimeout(() => playRemote(opt, tries + 1), 1500); return; }
+      remotePending = null;
+      setRule("Spotify isn't ready on this phone yet. Tap the record again.", true);
+      return;
+    }
+    remotePending = null;
+    await api("/me/player/play?device_id=" + dev.id, "PUT", { context_uri: opt.uri });
+    api("/me/player/shuffle?state=" + (opt.album ? "false" : "true") + "&device_id=" + dev.id, "PUT").catch(() => {});
+    setRule(mode === "evening" ? ""
+      : opt.album
+        ? "Albums stop when they end. Pick it again to hear it twice."
+        : "This runs until you pause it. Pick another any time to switch.");
+    setTimeout(pollRemote, 900);
+  } catch (e) {
+    if (e.message === "404" && tries === 0) openSpotifyApp(opt);
+    else if (e.message === "403") setRule("Spotify blocked playback. Playing from this page needs Spotify Premium.", true);
+    else if (e.message !== "no token" && e.message !== "401") setRule("Spotify didn't start that one. Try again in a moment.", true);
+  }
+}
+
+// What Spotify is playing right now, on any of your devices.
+function showRemoteState(s) {
+  if (!s || !s.item) { $("table").classList.remove("playing"); return; }
+  paused = !s.is_playing;
+  $("table").classList.toggle("playing", !paused);
+  $("now").hidden = false;
+  $("track").textContent = s.item.name;
+  const alb = s.item.album || {};
+  $("by").textContent = (s.item.artists || []).map(a => a.name).join(", ") + " · " + (alb.name || "") +
+    (s.device && s.device.type !== "Smartphone" ? " · on " + s.device.name : "");
+  const imgs = (alb.images || []).slice().sort((a, b) => (a.width || 0) - (b.width || 0));
+  const small = imgs.find(i => (i.width || 0) >= 64) || imgs[0];
+  const big = imgs.find(i => (i.width || 0) >= 300) || imgs[imgs.length - 1];
+  if (small) $("art").src = small.url;
+  if (big) setLabel(big.url);
+  setToggleIcon();
+}
+async function pollRemote() {
+  if (!remote || document.hidden || !loadAuth()) return;
+  try {
+    const r = await api("/me/player", "GET");
+    showRemoteState(r.status === 204 ? null : await r.json());
+  } catch (e) {}
+}
+function startPoll() { stopPoll(); pollRemote(); pollTimer = setInterval(pollRemote, 5000); }
+function stopPoll() { if (pollTimer) clearInterval(pollTimer); pollTimer = null; }
+
+function remoteCmd(c) {
+  const call = { play: ["/me/player/play", "PUT"], pause: ["/me/player/pause", "PUT"],
+                 next: ["/me/player/next", "POST"], previous: ["/me/player/previous", "POST"] }[c];
+  if (c === "play" || c === "pause") {
+    paused = c === "pause"; setToggleIcon(); $("table").classList.toggle("playing", !paused);
+  }
+  api(call[0], call[1]).catch(() => {}).finally(() => setTimeout(pollRemote, 600));
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!remote) return;
+  if (document.hidden) { stopPoll(); return; }
+  if (remotePending) { const p = remotePending; setTimeout(() => playRemote(p, 1), 700); }
+  if (loadAuth()) startPoll();
+});
+
+function togglePlayback() { if (remote) remoteCmd(paused ? "play" : "pause"); else if (player) player.togglePlay(); }
+$("toggle").addEventListener("click", togglePlayback);
+$("next").addEventListener("click", () => remote ? remoteCmd("next") : player && player.nextTrack());
+$("prev").addEventListener("click", () => remote ? remoteCmd("previous") : player && player.previousTrack());
 
 // Space bar pauses and resumes, unless you're typing somewhere.
 document.addEventListener("keydown", e => {
-  if (e.code === "Space" && player && !$("now").hidden && !/INPUT|TEXTAREA|BUTTON/.test(document.activeElement.tagName)) {
+  if (e.code === "Space" && (player || remote) && !$("now").hidden && !/INPUT|TEXTAREA|BUTTON/.test(document.activeElement.tagName)) {
     e.preventDefault();
-    player.togglePlay();
+    togglePlayback();
   }
 });
 
@@ -924,13 +1037,31 @@ document.addEventListener("keydown", e => {
 if (!document.fullscreenEnabled) $("fs").hidden = true;
 syncFull();
 
+// ---- Install as an app ----
+let installEvt = null;
+window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); installEvt = e; $("installBtn").hidden = false; });
+window.addEventListener("appinstalled", () => { installEvt = null; $("installBtn").hidden = true; });
+$("installBtn").addEventListener("click", async () => {
+  if (!installEvt) return;
+  installEvt.prompt();
+  try { await installEvt.userChoice; } catch (e) {}
+  installEvt = null; $("installBtn").hidden = true;
+});
+if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
+
 // ---- Start ----
+if (remote) $("signin").querySelector("p").textContent =
+  "Sign in to Spotify once. After that, tap anything here and it plays in the Spotify app on this phone.";
 render(clockMode());
 setToggleIcon();
 (async () => {
   try { await finishSignInIfReturning(); }
   catch (e) { setRule("Sign-in didn't finish. Try signing in again.", true); }
-  if (loadAuth()) { $("signin").hidden = true; startPlayer(); loadCovers().then(warmSpineColors, () => {}); }
+  if (loadAuth()) {
+    $("signin").hidden = true;
+    if (remote) startPoll(); else startPlayer();
+    loadCovers().then(warmSpineColors, () => {});
+  }
   else showSignIn();
 })();
 </script>
